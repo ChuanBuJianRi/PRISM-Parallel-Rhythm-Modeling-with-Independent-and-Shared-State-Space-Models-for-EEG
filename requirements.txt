@@ -1,0 +1,9 @@
+# Core, NPZ processing and synthetic tests
+numpy>=1.26
+torch>=2.6
+pytest>=8.0
+
+# Native EEG adapters
+scipy>=1.11
+mne>=1.6
+pyedflib>=0.1.30
