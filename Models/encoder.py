@@ -11,6 +11,7 @@ import torch.nn.functional as F
 
 from Utils.config import ModelConfig
 
+from .covariance import spatial_log_covariance
 from .cross_scale import CrossScaleOutput, DualPathCrossScaleMixer
 from .hpd import HPDState, MultiBandHPD, MultiBandHPDOutput
 from .spatial import (
@@ -21,6 +22,14 @@ from .spatial import (
 )
 from .ssm import BandSSMState, MultiBandSSM
 from .wavelet import AnalyticLiftingWavelet, WaveletOutput
+
+
+def standard19_positions() -> Tensor:
+    """Fixed output grid in PRISM head coordinates, independent of the input montage."""
+    from Datasets.eegmmidb.electrodes import positions_for_channels
+    from Datasets.eegmmidb.montages import STANDARD19_CHANNELS
+
+    return torch.tensor(positions_for_channels(STANDARD19_CHANNELS), dtype=torch.float32)
 
 
 def _field(batch: Any, name: str, default: Any = None) -> Any:
@@ -58,6 +67,7 @@ class PRISMEncoderOutput:
     cross_scale_tokens: Optional[Tensor]
     cross_scale_token_mask: Optional[Tensor]
     state: PRISMEncoderState
+    spatial_covariance: Optional[Tensor] = None
 
     @property
     def analytic_sensor_bands(self) -> List[Tensor]:
@@ -93,6 +103,7 @@ class PRISMEEGEncoder(nn.Module):
             reference_sampling_rate_hz=wavelet.reference_sampling_rate_hz,
             learnable=wavelet.learnable,
             demodulate_to_baseband=wavelet.demodulate_to_baseband,
+            correct_detail_aliasing=wavelet.correct_detail_aliasing,
         )
         num_bands = wavelet.levels + 1
         self.fast_backbone = MultiBandSSM(
@@ -137,15 +148,25 @@ class PRISMEEGEncoder(nn.Module):
         else:
             self.hpd_module = None
 
-        self.slow_gates = nn.ModuleList(
-            [nn.Linear(hpd.slow_dim, ssm.model_dim) for _ in range(num_bands)]
-        )
-        for gate in self.slow_gates:
-            nn.init.zeros_(gate.weight)
-            nn.init.zeros_(gate.bias)
-        pooled_input = num_bands * (ssm.model_dim + hpd.slow_dim)
+        pooled_input = num_bands * ssm.model_dim
+        self.slow_gates = nn.ModuleList()
+        # The readout layout is fixed at construction, including for legacy
+        # experiments which detach the tracker and gates after initialization.
+        self._has_slow_pool = hpd.enabled or hpd.legacy_slow_pool
+        if self._has_slow_pool:
+            pooled_input += num_bands * hpd.slow_dim
+            for _ in range(num_bands):
+                gate = nn.Linear(hpd.slow_dim, ssm.model_dim)
+                nn.init.zeros_(gate.weight)
+                nn.init.zeros_(gate.bias)
+                self.slow_gates.append(gate)
         if config.log_amplitude_side_channel:
             pooled_input += 1
+        grid = None
+        if config.spatial_covariance:
+            grid = self.scalp_basis(standard19_positions())
+            pooled_input += num_bands * (len(grid) * (len(grid) + 1) // 2)
+        self.register_buffer("covariance_basis", grid, persistent=False)
         self.pooling_head = nn.Sequential(
             nn.Linear(pooled_input, config.pooled_dim),
             nn.GELU(),
@@ -244,6 +265,52 @@ class PRISMEEGEncoder(nn.Module):
         aligned = slow.index_select(1, source)
         aligned = aligned * available[None, :, None].to(aligned.dtype)
         return aligned, available
+
+    def _apply_slow_gates(
+        self,
+        fast_latents: List[Tensor],
+        pre_norm_fast_latents: List[Tensor],
+        hpd_output: MultiBandHPDOutput,
+        band_time_masks: List[Tensor],
+        fusion_weight: Tensor,
+    ) -> tuple[List[Tensor], List[Tensor], List[Tensor]]:
+        """Apply the optional slow branch used by earlier profiles."""
+        slow_pooled: List[Tensor] = []
+        gated_latents: List[Tensor] = []
+        pre_norm_gated_latents: List[Tensor] = []
+        for band_index, (latent, pre_norm_latent, slow, gate_layer) in enumerate(
+            zip(
+                fast_latents,
+                pre_norm_fast_latents,
+                hpd_output.slow_embeddings,
+                self.slow_gates,
+            )
+        ):
+            band_hpd = hpd_output.bands[band_index]
+            slow_aligned, slow_available = self._causal_hold_slow(
+                slow,
+                band_hpd.sample_indices,
+                latent.shape[-1],
+            )
+            gate = 0.5 + torch.sigmoid(gate_layer(slow_aligned))
+            gate = 1.0 + fusion_weight * (gate - 1.0)
+            gate = gate.permute(0, 2, 1).unsqueeze(1)
+            gate = torch.where(
+                slow_available[None, None, None, :],
+                gate,
+                torch.ones_like(gate),
+            )
+            gated_latents.append(latent * gate)
+            pre_norm_gated_latents.append(pre_norm_latent * gate)
+            sample_indices = band_hpd.sample_indices
+            slow_weight = band_time_masks[band_index][:, sample_indices].to(
+                slow.dtype
+            ) * band_hpd.valid_fraction.to(slow.dtype)
+            slow_pooled.append(
+                (slow * slow_weight.unsqueeze(-1)).sum(dim=1)
+                / slow_weight.sum(dim=1, keepdim=True).clamp_min(1.0)
+            )
+        return gated_latents, pre_norm_gated_latents, slow_pooled
 
     @staticmethod
     def _fill_true_missing_values(
@@ -536,7 +603,7 @@ class PRISMEEGEncoder(nn.Module):
                 observed_fraction >= self.config.spatial.min_observed_channel_fraction
             )
 
-        hpd_time_mask = time_mask.clone()
+        visible_time_mask = time_mask.clone()
         if observation_mask is not None:
             current_valid_observations = (
                 observation_mask & channel_mask[:, :, None] & time_mask[:, None, :]
@@ -547,16 +614,16 @@ class PRISMEEGEncoder(nn.Module):
             current_observed_fraction = (
                 current_valid_observations / current_possible_observations
             )
-            hpd_time_mask = hpd_time_mask & (
+            visible_time_mask = visible_time_mask & (
                 current_observed_fraction
                 >= self.config.spatial.min_observed_channel_fraction
             )
         if pretraining_corruption_time is not None:
-            hpd_time_mask = hpd_time_mask & ~pretraining_corruption_time
+            visible_time_mask = visible_time_mask & ~pretraining_corruption_time
 
         projections: List[SpatialProjectionOutput] = []
         scalp_bands, observabilities, mode_masks = [], [], []
-        band_time_masks, hpd_validity_masks = [], []
+        band_time_masks, visible_band_masks = [], []
         spatial_channel_mask = channel_reliability
         for band in wavelet_output.bands:
             projection = self.spatial_projector(
@@ -574,8 +641,8 @@ class PRISMEEGEncoder(nn.Module):
             band_time_masks.append(
                 self._downsample_time_mask(target_time_mask, scalp.shape[-1])
             )
-            hpd_validity_masks.append(
-                self._downsample_time_mask(hpd_time_mask, scalp.shape[-1])
+            visible_band_masks.append(
+                self._downsample_time_mask(visible_time_mask, scalp.shape[-1])
             )
             projections.append(projection)
 
@@ -586,7 +653,7 @@ class PRISMEEGEncoder(nn.Module):
                 scalp_bands,
                 time_steps=wavelet_output.time_steps,
                 states=old_hpd_states,
-                validity_masks=hpd_validity_masks,
+                validity_masks=visible_band_masks,
             )
 
         old_ssm_states = None if state is None else state.ssm
@@ -596,50 +663,13 @@ class PRISMEEGEncoder(nn.Module):
             states=old_ssm_states,
         )
 
-        slow_pooled: List[Tensor] = []
-        gated_latents: List[Tensor] = []
-        pre_norm_gated_latents: List[Tensor] = []
+        gated_latents = fast_latents
+        pre_norm_gated_latents = pre_norm_fast_latents
         if hpd_output is not None:
             fusion_weight = self.hpd_module.fusion_weight.clamp(0.0, 1.0)
-            for band_index, (latent, pre_norm_latent, slow, gate_layer) in enumerate(
-                zip(
-                    fast_latents,
-                    pre_norm_fast_latents,
-                    hpd_output.slow_embeddings,
-                    self.slow_gates,
-                )
-            ):
-                band_hpd = hpd_output.bands[band_index]
-                slow_aligned, slow_available = self._causal_hold_slow(
-                    slow,
-                    band_hpd.sample_indices,
-                    latent.shape[-1],
-                )
-                gate = 0.5 + torch.sigmoid(gate_layer(slow_aligned))
-                gate = 1.0 + fusion_weight * (gate - 1.0)
-                gate = gate.permute(0, 2, 1).unsqueeze(1)
-                gate = torch.where(
-                    slow_available[None, None, None, :],
-                    gate,
-                    torch.ones_like(gate),
-                )
-                gated_latents.append(latent * gate)
-                pre_norm_gated_latents.append(pre_norm_latent * gate)
-                sample_indices = band_hpd.sample_indices
-                slow_weight = band_time_masks[band_index][:, sample_indices].to(
-                    slow.dtype
-                ) * band_hpd.valid_fraction.to(slow.dtype)
-                slow_pooled.append(
-                    (slow * slow_weight.unsqueeze(-1)).sum(dim=1)
-                    / slow_weight.sum(dim=1, keepdim=True).clamp_min(1.0)
-                )
-        else:
-            gated_latents = fast_latents
-            pre_norm_gated_latents = pre_norm_fast_latents
-            slow_pooled = [
-                signal.new_zeros(batch_size, self.config.hpd.slow_dim)
-                for _ in fast_latents
-            ]
+            gated_latents, pre_norm_gated_latents, slow_pooled = self._apply_slow_gates(
+                fast_latents, pre_norm_fast_latents, hpd_output, band_time_masks, fusion_weight
+            )
 
         cross_scale_output: Optional[CrossScaleOutput] = None
         if self.cross_scale_mixer is not None:
@@ -669,40 +699,37 @@ class PRISMEEGEncoder(nn.Module):
             gated_latents = cross_scale_output.latents
             pre_norm_gated_latents = cross_scale_output.pre_norm_latents
 
+        # Both statistics use the same visible core, excluding context, padding
+        # and the student's corruption guard on each native wavelet clock.
+        readout_masks = [
+            core & visible for core, visible in zip(band_time_masks, visible_band_masks)
+        ]
         relations = None
         if self.config.ssm.late_fusion:
             from .late_fusion import late_band_statistics
 
             relations = late_band_statistics(
                 pre_norm_gated_latents, observabilities,
-                [core & visible for core, visible in zip(band_time_masks, hpd_validity_masks)],
+                readout_masks,
                 self.fast_backbone.strides,
             )
 
         pooled_parts = []
-        for band_index, (latent, observability, mask, slow) in enumerate(zip(
-            gated_latents,
-            observabilities,
-            band_time_masks,
-            slow_pooled,
-        )):
+        for band_index, (latent, observability, mask) in enumerate(
+            zip(gated_latents, observabilities, band_time_masks, strict=True)
+        ):
             fast_summary = self._pool_fast_band(latent, observability, mask)
             if relations is not None:
                 fast_summary = fast_summary + relations[band_index]
-            fallback_slow = self._fallback_slow_pool(
-                fast_summary,
-                self.config.hpd.slow_dim,
-            )
             pooled_parts.append(fast_summary)
-            pooled_parts.append(
-                torch.lerp(
-                    fallback_slow.to(slow.dtype),
-                    slow,
-                    fusion_weight,
-                )
-                if hpd_output is not None
-                else fallback_slow
-            )
+            if self._has_slow_pool:
+                # Older checkpoints interleave a slow slot after each band,
+                # even when the tracker is temporarily disabled.
+                summary = self._fallback_slow_pool(fast_summary, self.config.hpd.slow_dim)
+                if hpd_output is not None:
+                    slow = slow_pooled[band_index]
+                    summary = torch.lerp(summary.to(slow.dtype), slow, fusion_weight)
+                pooled_parts.append(summary)
 
         if self.config.log_amplitude_side_channel:
             amplitude_scale = _field(batch, "amplitude_scales")
@@ -747,6 +774,12 @@ class PRISMEEGEncoder(nn.Module):
             pooled_parts.append(
                 torch.log(amplitude_scale.clamp_min(1e-6)).unsqueeze(-1)
             )
+        spatial_covariance = None
+        if self.covariance_basis is not None:
+            spatial_covariance = spatial_log_covariance(
+                pre_norm_gated_latents, readout_masks, self.covariance_basis
+            )
+            pooled_parts.append(spatial_covariance)
         pooled = self.pooling_head(torch.cat(pooled_parts, dim=-1))
         if cross_scale_output is not None:
             assert self.cross_scale_pool_logit is not None
@@ -778,4 +811,5 @@ class PRISMEEGEncoder(nn.Module):
                 None if cross_scale_output is None else cross_scale_output.token_mask
             ),
             state=output_state,
+            spatial_covariance=spatial_covariance,
         )

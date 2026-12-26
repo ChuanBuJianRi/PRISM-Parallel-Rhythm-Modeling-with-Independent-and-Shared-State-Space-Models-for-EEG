@@ -53,14 +53,17 @@ class PRISMPretrainModel(nn.Module):
             model_dim=config.ssm.model_dim,
             output_dim=1,
         )
-        feature_dim = config.hpd.rank * config.hpd.rank + 1
+        self.hpd_predictor: Optional[HPDGeometryPredictor] = None
+        self.fast_hpd_predictor: Optional[FastHPDTangentPredictor] = None
+        # Old core-SSL checkpoints also serialized the frozen prediction heads.
+        if not (config.hpd.enabled or config.hpd.legacy_slow_pool):
+            return
         self.hpd_predictor = HPDGeometryPredictor(
             num_bands=num_bands,
             slow_dim=config.hpd.slow_dim,
-            feature_dim=feature_dim,
+            feature_dim=config.hpd.rank ** 2 + 1,
             horizons_seconds=config.hpd.prediction_horizons_seconds,
         )
-        self.fast_hpd_predictor: Optional[FastHPDTangentPredictor] = None
         if self.loss_config.hpd_fast_weight > 0:
             # Keep augmentation/dropout RNG streams identical to an ablation
             # without this auxiliary head.
@@ -92,7 +95,7 @@ class PRISMPretrainModel(nn.Module):
         ]
         hpd_predictions: Dict[str, Tensor] = {}
         fast_hpd_predictions: Dict[str, Tensor] = {}
-        if encoded.hpd is not None:
+        if encoded.hpd is not None and self.hpd_predictor is not None:
             hpd_predictions = self.hpd_predictor(
                 encoded.hpd.slow_embeddings
             )

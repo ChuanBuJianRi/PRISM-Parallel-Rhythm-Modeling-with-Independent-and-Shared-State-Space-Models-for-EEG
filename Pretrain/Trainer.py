@@ -253,10 +253,10 @@ class PretrainingTrainer:
             "full_ssl",
         }:
             raise ValueError("PretrainingTrainer requires a pretraining stage")
-        configured_horizons = (
-            *config.loss.latent_horizons_seconds,
-            *config.model.hpd.prediction_horizons_seconds,
-        )
+        self._use_hpd = config.model.hpd.enabled and config.training.stage in FULL_SSL_STAGES
+        configured_horizons = list(config.loss.latent_horizons_seconds)
+        if self._use_hpd:
+            configured_horizons.extend(config.model.hpd.prediction_horizons_seconds)
         if any(float(value) > 0 for value in configured_horizons):
             raise ValueError(
                 "the current offline FFT-Hilbert trainer never permits positive "
@@ -276,14 +276,8 @@ class PretrainingTrainer:
                 "FFT-Hilbert front-end; keep carry_streaming_state=False"
             )
         base_model = model.to(device)
-        if config.training.stage in {
-            "mechanism",
-            "core_ssl",
-            "cross_montage_ssl",
-            "montage_triplet_ssl",
-            "montage_triplet_hard_negative_ssl",
-        }:
-            # HPD is introduced only after the fast representation is stable.
+        if not self._use_hpd and base_model.hpd_predictor is not None:
+            # Keep the original frozen parameters for legacy core-SSL resumes.
             base_model.encoder.hpd_module = None
             base_model.encoder.slow_gates.requires_grad_(False)
             base_model.hpd_predictor.requires_grad_(False)
@@ -309,22 +303,14 @@ class PretrainingTrainer:
         latent_weight = (
             0.0 if config.training.stage == "mechanism" else config.loss.latent_weight
         )
-        hpd_weight = (
-            config.loss.hpd_weight if config.training.stage in FULL_SSL_STAGES else 0.0
-        )
-        hpd_fast_weight = (
-            config.loss.hpd_fast_weight
-            if config.training.stage in FULL_SSL_STAGES
-            else 0.0
-        )
         self.composer = WeightedLossComposer(
             latent_weight=latent_weight,
             analytic_weight=config.loss.analytic_weight,
             view_weight=config.loss.view_weight,
-            hpd_weight=hpd_weight,
-            hpd_fast_weight=hpd_fast_weight,
+            hpd_weight=config.loss.hpd_weight if self._use_hpd else 0.0,
+            hpd_fast_weight=config.loss.hpd_fast_weight if self._use_hpd else 0.0,
             equivariance_weight=config.loss.equivariance_weight,
-            hpd_warmup_steps=config.loss.hpd_warmup_steps,
+            hpd_warmup_steps=config.loss.hpd_warmup_steps if self._use_hpd else 0,
             cross_montage_weight=(
                 1.0 if config.training.stage in MONTAGE_TRIPLET_STAGES else 0.0
             ),
@@ -740,7 +726,7 @@ class PretrainingTrainer:
 
     @torch.no_grad()
     def _set_hpd_fusion_weight(self) -> None:
-        if self.config.training.stage not in FULL_SSL_STAGES:
+        if not self._use_hpd:
             return
         student_hpd = self.student_encoder.hpd_module
         teacher_hpd = self.teacher.model.hpd_module
@@ -1277,7 +1263,9 @@ class PretrainingTrainer:
         else:
             raw_losses["cross_band"] = raw_losses["latent"] * 0.0
 
-        if student.encoder.hpd is not None and teacher.hpd is not None:
+        if self._use_hpd:
+            if student.encoder.hpd is None or teacher.hpd is None:
+                raise ValueError("HPD supervision requires both student and teacher outputs")
             hpd_target_masks = self._hpd_target_masks(
                 views.masked_time,
                 student,
@@ -1303,9 +1291,6 @@ class PretrainingTrainer:
                 target_masks=hpd_target_masks,
                 epsilon=self.config.loss.epsilon,
             )
-        else:
-            raw_losses["hpd"] = raw_losses["latent"] * 0.0
-            raw_losses["hpd_fast"] = raw_losses["latent"] * 0.0
 
         if self.config.loss.equivariance_weight > 0:
             shifted_batch, delta = self.views.make_time_shifted_view(views.teacher)
@@ -1402,8 +1387,14 @@ class PretrainingTrainer:
         )
 
         zero = latent_losses[0] * 0.0
+        raw_losses = {
+            "latent": torch.stack(latent_losses).mean(),
+            "analytic": torch.stack((subset32_analytic, standard19_analytic)).mean(),
+            "view": torch.stack((subset32_view, standard19_view)).mean(),
+            "cross_montage": torch.stack((subset32_cross, standard19_cross)).mean(),
+        }
         hpd_details: Dict[str, Tensor] = {}
-        if self.config.training.stage == "montage_triplet_full_ssl":
+        if self._use_hpd:
             if teacher.hpd is None:
                 raise ValueError("triplet full SSL requires an HPD teacher")
             branch_hpd_losses = []
@@ -1445,20 +1436,9 @@ class PretrainingTrainer:
                 hpd_details[f"hpd_{name}"] = branch_loss.detach()
                 hpd_details[f"hpd_fast_{name}"] = fast_branch_loss.detach()
                 hpd_details[f"hpd_target_blocks_{name}"] = target_count
-            hpd_loss = torch.stack(branch_hpd_losses).mean()
-            fast_hpd_loss = torch.stack(branch_fast_hpd_losses).mean()
-        else:
-            hpd_loss = zero
-            fast_hpd_loss = zero
-        raw_losses = {
-            "latent": torch.stack(latent_losses).mean(),
-            "analytic": torch.stack((subset32_analytic, standard19_analytic)).mean(),
-            "view": torch.stack((subset32_view, standard19_view)).mean(),
-            "cross_montage": torch.stack((subset32_cross, standard19_cross)).mean(),
-            "hpd": hpd_loss,
-            "hpd_fast": fast_hpd_loss,
-            "equivariance": zero,
-        }
+            raw_losses["hpd"] = torch.stack(branch_hpd_losses).mean()
+            raw_losses["hpd_fast"] = torch.stack(branch_fast_hpd_losses).mean()
+        raw_losses["equivariance"] = zero
         details = self._average_details(
             subset32_analytic_details,
             standard19_analytic_details,
@@ -1561,9 +1541,10 @@ class PretrainingTrainer:
                 gradient_details["gradient/latent_predictor"] = (
                     self._module_gradient_norm(base_model.latent_predictor)
                 )
-                gradient_details["gradient/hpd_predictor"] = self._module_gradient_norm(
-                    base_model.hpd_predictor
-                )
+                if base_model.hpd_predictor is not None:
+                    gradient_details["gradient/hpd_predictor"] = (
+                        self._module_gradient_norm(base_model.hpd_predictor)
+                    )
                 if base_model.fast_hpd_predictor is not None:
                     gradient_details["gradient/fast_hpd_predictor"] = (
                         self._module_gradient_norm(base_model.fast_hpd_predictor)

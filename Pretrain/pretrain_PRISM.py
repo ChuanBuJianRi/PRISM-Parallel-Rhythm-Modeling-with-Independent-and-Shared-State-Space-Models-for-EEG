@@ -14,7 +14,7 @@ from typing import Any, Mapping, Protocol
 import numpy as np
 import torch
 
-from Utils.config import Config, SHARED_PROFILES, config_from_dict, get_config
+from Utils.config import Config, DEFAULT_PROFILE, SHARED_PROFILES, config_from_dict, get_config
 from Datasets.leakage import validate_audit_provenance
 from Datasets.pretraining_dataset import ManifestSource
 from Models import PRISMPretrainModel
@@ -77,7 +77,7 @@ def _merge(base: dict, overrides: Mapping, path: str = "") -> dict:
     return base
 
 
-def load_config(path: str | None = None, *, smoke_test: bool = False, profile: str = "shared_private_late") -> Config:
+def load_config(path: str | None = None, *, smoke_test: bool = False, profile: str = DEFAULT_PROFILE) -> Config:
     if smoke_test:
         profile = "debug_" + profile if profile in SHARED_PROFILES else "debug"
     config = get_config(profile)
@@ -282,7 +282,7 @@ def run_pretraining(config: Config, source: BatchSource, *, smoke_test: bool = F
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=("original_10m", "original", "prism_xl", *SHARED_PROFILES),
-                        default="shared_private_late", help="Encoder profile (default: shared_private_late)")
+                        default=DEFAULT_PROFILE, help="Encoder profile (default: %(default)s)")
     parser.add_argument("--config", help="JSON overrides on the selected PRISM configuration")
     source_group = parser.add_mutually_exclusive_group(required=True)
     source_group.add_argument("--manifest", type=Path, help="Audited JSONL from Preprocessing")

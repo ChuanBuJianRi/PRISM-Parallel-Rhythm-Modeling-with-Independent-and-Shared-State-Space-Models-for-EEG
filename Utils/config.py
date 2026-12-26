@@ -170,6 +170,7 @@ class WaveletConfig:
     learning_rate_scale: float = 0.2
     demodulate_to_baseband: bool = True
     numerical_pr_tolerance: float = 1e-5
+    correct_detail_aliasing: bool = False
 
 
 @dataclass
@@ -224,6 +225,9 @@ class HPDConfig:
     # masked-state reconstruction is leakage-safe. Positive horizons stay
     # disabled until a separate causal front-end and external future chunks exist.
     prediction_horizons_seconds: List[float] = field(default_factory=lambda: [0.0])
+    # Historical core_ssl exports kept gates and a fallback slow vector
+    # even when the tracker was absent. New encoders omit both.
+    legacy_slow_pool: bool = False
 
 
 @dataclass
@@ -252,6 +256,7 @@ class ModelConfig:
     log_amplitude_side_channel: bool = True
     pooled_dim: int = 256
     downstream_num_classes: int = 2
+    spatial_covariance: bool = False
 
 
 @dataclass
@@ -528,6 +533,10 @@ class Config:
             "model.wavelet.demodulate_to_baseband",
             wavelet.demodulate_to_baseband,
         )
+        _require_bool(
+            "model.wavelet.correct_detail_aliasing",
+            wavelet.correct_detail_aliasing,
+        )
         _positive(
             "model.wavelet.numerical_pr_tolerance",
             wavelet.numerical_pr_tolerance,
@@ -606,6 +615,9 @@ class Config:
                     raise ValueError(f"model.ssm.shared_private is incompatible with {name}")
 
         _require_bool("model.hpd.enabled", hpd.enabled)
+        _require_bool("model.hpd.legacy_slow_pool", hpd.legacy_slow_pool)
+        if hpd.enabled and hpd.legacy_slow_pool:
+            raise ValueError("legacy_slow_pool is only for exports with HPD disabled")
         hpd_rank = _integer("model.hpd.rank", hpd.rank, minimum=1)
         _positive("model.hpd.update_rate_hz", hpd.update_rate_hz)
         _positive("model.hpd.time_constant_seconds", hpd.time_constant_seconds)
@@ -619,7 +631,7 @@ class Config:
         )
         if len(set(hpd_horizons)) != len(hpd_horizons):
             raise ValueError("HPD prediction horizons must be unique")
-        if hpd_rank > number_modes:
+        if hpd.enabled and hpd_rank > number_modes:
             raise ValueError("HPD rank cannot exceed the number of scalp modes")
 
         _require_bool("model.cross_scale.enabled", cross_scale.enabled)
@@ -665,6 +677,7 @@ class Config:
         _require_bool(
             "model.log_amplitude_side_channel", model.log_amplitude_side_channel
         )
+        _require_bool("model.spatial_covariance", model.spatial_covariance)
         _integer("model.pooled_dim", model.pooled_dim, minimum=1)
         _integer(
             "model.downstream_num_classes",
@@ -1009,18 +1022,20 @@ class Config:
             ]
             if training.stage != "mechanism":
                 active_weights.append(loss_weights["latent"])
+            if training.stage == "montage_triplet_full_ssl" and not hpd.enabled:
+                raise ValueError("montage_triplet_full_ssl requires model.hpd.enabled=True")
             if training.stage in {"full_ssl", "montage_triplet_full_ssl"}:
-                active_weights.append(loss_weights["hpd"])
-                active_weights.append(loss_weights["hpd_fast"])
-                if not hpd.enabled:
-                    raise ValueError("full SSL stages require model.hpd.enabled=True")
+                if hpd.enabled:
+                    active_weights.extend((loss_weights["hpd"], loss_weights["hpd_fast"]))
+                elif loss_weights["hpd"] or loss_weights["hpd_fast"]:
+                    raise ValueError("Set both HPD loss weights to zero when model.hpd.enabled=False")
             if not any(weight > 0 for weight in active_weights):
                 raise ValueError(
                     "the selected pretraining stage requires at least one "
                     "positive active loss weight"
                 )
 
-        all_horizons = (*latent_horizons, *hpd_horizons)
+        all_horizons = (*latent_horizons, *hpd_horizons) if hpd.enabled else latent_horizons
         if data.strict_leakage_checks and any(value > 0 for value in all_horizons):
             raise ValueError(
                 "positive same-chunk horizons are forbidden with the current "
@@ -1054,6 +1069,15 @@ class Config:
 
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(self)
+        hpd = payload["model"]["hpd"]
+        if hpd["enabled"] or hpd["legacy_slow_pool"]:
+            # Preserve legacy checkpoint signatures. New fast-only exports
+            # explicitly store legacy_slow_pool=False.
+            del hpd["legacy_slow_pool"]
+        if not payload["model"]["spatial_covariance"]:
+            del payload["model"]["spatial_covariance"]
+        if not payload["model"]["wavelet"]["correct_detail_aliasing"]:
+            del payload["model"]["wavelet"]["correct_detail_aliasing"]
         ssm = payload["model"]["ssm"]
         # Preserve the first shared/private profile's checkpoint schema too.
         if not ssm["coupling_energy"]:
@@ -1115,6 +1139,8 @@ def config_from_dict(payload: Mapping[str, Any]) -> Config:
         section_name="config",
     )
     saved_model = dict(top_level["model"])
+    # Older checkpoints have the original, narrower pooling layer.
+    saved_model.setdefault("spatial_covariance", False)
     # Predictor settings briefly lived in ModelConfig. Migrate those saved
     # payloads while restoring the encoder's original architecture boundary.
     legacy_predictor_hidden = saved_model.pop(
@@ -1201,10 +1227,12 @@ def config_from_dict(payload: Mapping[str, Any]) -> Config:
             section_name="model.spatial",
         )
     )
+    saved_wavelet = dict(model_kwargs["wavelet"])
+    saved_wavelet.setdefault("correct_detail_aliasing", False)
     model_kwargs["wavelet"] = WaveletConfig(
         **_strict_section_kwargs(
             WaveletConfig,
-            model_kwargs["wavelet"],
+            saved_wavelet,
             section_name="model.wavelet",
         )
     )
@@ -1223,10 +1251,12 @@ def config_from_dict(payload: Mapping[str, Any]) -> Config:
             section_name="model.ssm",
         )
     )
+    saved_hpd = dict(model_kwargs["hpd"])
+    saved_hpd.setdefault("legacy_slow_pool", saved_hpd.get("enabled") is False)
     model_kwargs["hpd"] = HPDConfig(
         **_strict_section_kwargs(
             HPDConfig,
-            model_kwargs["hpd"],
+            saved_hpd,
             section_name="model.hpd",
         )
     )
@@ -1287,17 +1317,21 @@ def config_from_dict(payload: Mapping[str, Any]) -> Config:
     return config
 
 
-SHARED_PROFILES = ("shared_private_coupled", "shared_private_coupled_energy", "shared_private_late")
+DEFAULT_PROFILE = "shared_private_lite"
+SHARED_PROFILES = (
+    "shared_private_coupled", "shared_private_coupled_energy",
+    "shared_private_late", "shared_private_cov", DEFAULT_PROFILE,
+)
 
 
-def get_config(profile: str = "shared_private_late") -> Config:
-    """Select the default late-fusion encoder or an alternative PRISM profile."""
+def get_config(profile: str = DEFAULT_PROFILE) -> Config:
+    """Select the fast-only spatial covariance encoder or a legacy profile."""
     cfg = Config()
     cfg.runtime.output_dir = "Checkpoints/pretraining"
     cfg.runtime.num_workers = 0
     cfg.training.stage = "full_ssl"
     if profile == "original_10m" or profile in SHARED_PROFILES:
-        # Scale the original SSM and HPD hidden width; retain their topology.
+        # Keep the same SSM size across all main comparison profiles.
         cfg.model.ssm.model_dim = 192
         cfg.model.ssm.state_dim = 64
         cfg.model.ssm.num_layers = 12
@@ -1347,8 +1381,14 @@ def get_config(profile: str = "shared_private_late") -> Config:
     if variant in SHARED_PROFILES:
         ssm = cfg.model.ssm
         ssm.shared_private = True
-        ssm.late_fusion = variant == "shared_private_late"
-        if not ssm.late_fusion:
+        cfg.model.spatial_covariance = variant in {"shared_private_lite", "shared_private_cov"}
+        ssm.late_fusion = variant in {"shared_private_late", "shared_private_cov"}
+        if variant == "shared_private_lite":
+            cfg.model.hpd.enabled = False
+            cfg.loss.hpd_weight = 0.0
+            cfg.loss.hpd_fast_weight = 0.0
+            cfg.loss.hpd_warmup_steps = 0
+        elif variant in {"shared_private_coupled", "shared_private_coupled_energy"}:
             ssm.coupling_rank = 2 if profile.startswith("debug_") else 8
             ssm.coupling_energy = variant == "shared_private_coupled_energy"
     cfg.validate()

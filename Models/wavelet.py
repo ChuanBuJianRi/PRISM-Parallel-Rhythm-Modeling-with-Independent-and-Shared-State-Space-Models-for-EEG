@@ -267,6 +267,7 @@ class AnalyticLiftingWavelet(nn.Module):
         reference_sampling_rate_hz: float = 200.0,
         learnable: bool = True,
         demodulate_to_baseband: bool = True,
+        correct_detail_aliasing: bool = False,
     ):
         super().__init__()
         self.lifting = LearnableLiftingWavelet(
@@ -276,6 +277,7 @@ class AnalyticLiftingWavelet(nn.Module):
             learnable=learnable,
         )
         self.demodulate_to_baseband = demodulate_to_baseband
+        self.correct_detail_aliasing = correct_detail_aliasing
 
     @property
     def num_bands(self) -> int:
@@ -322,14 +324,27 @@ class AnalyticLiftingWavelet(nn.Module):
 
         analytic = analytic_signal(real)
         if self.demodulate_to_baseband and not is_lowpass:
-            sample_index = torch.arange(
-                real.shape[-1], device=real.device, dtype=torch.float32
-            )
-            time = (
-                start_times_seconds[:, None]
-                + time_step[:, None] * sample_index[None, :]
-            )
-            phase = -2.0 * math.pi * center[:, None] * time
+            if self.correct_detail_aliasing:
+                # Decimation folds the detail center from +3/4 to -1/4
+                # cycles/sample. The real-signal Hilbert transform keeps the
+                # mirrored positive half. Restore the physical orientation.
+                analytic = analytic.conj()
+                # Reduce the absolute start phase in double precision. The
+                # carrier advances by exactly three quarters of a cycle per tick.
+                f0 = rates.double() * (0.75 / downsample)
+                origin = (start_times_seconds * f0).remainder(1.0)
+                tick = torch.arange(real.shape[-1], device=real.device)
+                cycles = origin[:, None] + 0.75 * tick.remainder(4).double()
+                phase = (-2.0 * math.pi * cycles.remainder(1.0)).float()
+            else:
+                sample_index = torch.arange(
+                    real.shape[-1], device=real.device, dtype=torch.float32
+                )
+                time = (
+                    start_times_seconds[:, None]
+                    + time_step[:, None] * sample_index[None, :]
+                )
+                phase = -2.0 * math.pi * center[:, None] * time
             carrier = torch.polar(torch.ones_like(phase), phase)
             analytic = analytic * carrier[:, None, :]
         return WaveletBand(
@@ -370,7 +385,7 @@ class AnalyticLiftingWavelet(nn.Module):
         else:
             start_times_seconds = torch.as_tensor(
                 start_times_seconds,
-                dtype=torch.float32,
+                dtype=torch.float64 if self.correct_detail_aliasing else torch.float32,
                 device=signal.device,
             )
             if start_times_seconds.ndim == 0:

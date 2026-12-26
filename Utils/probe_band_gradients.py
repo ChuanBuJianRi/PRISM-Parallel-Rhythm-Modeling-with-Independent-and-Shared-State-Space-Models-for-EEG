@@ -15,14 +15,14 @@ from unittest.mock import patch
 
 import torch
 
-from Utils.config import get_config
+from Utils.config import DEFAULT_PROFILE, get_config
 from Models import PRISMPretrainModel
 from Models.coupled import MultirateMemory
 from Pretrain.pretrain_PRISM import PretrainingTrainer, SyntheticSource
 from Utils import make_synthetic_batch, seed_everything
 
 
-PROFILES = ("shared_private_coupled_energy", "shared_private_late")
+PROFILES = ("shared_private_coupled_energy", "shared_private_late", "shared_private_cov", DEFAULT_PROFILE)
 BANDS = ("D1", "D2", "D3", "D4", "A4")
 POLES = ("decay_raw", "frequency_raw")
 TOLERANCE = 1e-4

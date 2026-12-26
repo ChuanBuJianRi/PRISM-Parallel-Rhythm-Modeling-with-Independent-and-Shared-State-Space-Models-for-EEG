@@ -41,10 +41,44 @@ def assert_state_equal(a, b):
         assert a == b
 
 
-def test_default_encoder_matches_released_profile():
-    assert get_config() == load_config() == get_config("shared_private_late")
-    assert get_config().model.ssm.late_fusion
-    assert not get_config().model.ssm.coupling_rank
+def test_default_encoder_has_only_fast_bands_and_spatial_readout():
+    cfg = get_config()
+    recipe = Path(__file__).resolve().parents[1] / "Pretrain" / "pretrain.json"
+    assert cfg == load_config() == get_config("shared_private_lite")
+    assert load_config(str(recipe)).model == cfg.model
+    assert cfg.training.stage == "full_ssl"
+    assert cfg.loss.hpd_weight == cfg.loss.hpd_fast_weight == 0
+    assert not cfg.model.hpd.enabled
+    assert cfg.model.spatial_covariance and cfg.model.log_amplitude_side_channel
+    assert cfg.model.ssm.shared_private and not cfg.model.ssm.late_fusion
+    assert not cfg.model.ssm.coupling_rank
+    model = PRISMPretrainModel(cfg.model, cfg.loss)
+    encoder = model.encoder
+    assert encoder.hpd_module is None and not encoder.slow_gates
+    assert not any(isinstance(module, torch.nn.GRU) for module in model.modules())
+    assert not any("hpd" in key or "slow_gates" in key for key in model.state_dict())
+    assert len(encoder.fast_backbone.bands) == 5
+    assert not encoder.fast_backbone.memories
+    assert encoder.pooling_head[0].weight.shape == (256, 5 * 192 + 1 + 950)
+    assert sum(p.numel() for p in encoder.parameters()) == 10_449_256
+
+
+@pytest.mark.parametrize("key", ["hpd_weight", "hpd_fast_weight"])
+def test_hpd_losses_require_the_slow_path(key):
+    cfg = get_config()
+    setattr(cfg.loss, key, 0.2)
+    with pytest.raises(ValueError, match="(?i)hpd"):
+        cfg.validate()
+
+
+def test_previous_covariance_profile_retains_hpd_and_late_fusion():
+    cfg = get_config("shared_private_cov")
+    assert cfg.model.spatial_covariance and cfg.model.ssm.late_fusion
+    assert cfg.model.hpd.enabled and not cfg.model.ssm.coupling_rank
+    assert config_from_dict(cfg.to_dict()) == cfg
+    encoder = PRISMEEGEncoder(cfg.model)
+    assert encoder.pooling_head[0].in_features == 2_871
+    assert sum(p.numel() for p in encoder.parameters()) == 11_628_136
 
 
 def test_original_profile_has_no_task_head_or_x_mixer():
@@ -219,8 +253,11 @@ def test_core_ssl_export_describes_actual_encoder(tmp_path):
     assert checkpoint["config"]["model"]["hpd"]["enabled"]
     payload = cfg.to_dict()
     payload["model"] = export["config"]
+    # Historical core_ssl exports omit the flag and retain the slow columns.
+    assert "legacy_slow_pool" not in payload["model"]["hpd"]
     encoder = PRISMEEGEncoder(config_from_dict(payload).model)
     encoder.load_state_dict(export["encoder"], strict=True)
+    assert encoder.pooling_head[0].in_features == 3 * (8 + 16) + 1
     with torch.no_grad():
         output = encoder(SyntheticSource(cfg).next_batch())
     assert output.hpd is None
@@ -246,14 +283,16 @@ def test_resume_does_not_overwrite_another_run(tmp_path):
     assert result["completed"]
 
 
-def test_full_size_batch_one_warmup_and_wavelet_unfreeze(tmp_path):
-    cfg = get_config()
+@pytest.mark.parametrize("profile", ["shared_private_lite", "shared_private_cov"])
+def test_full_size_batch_one_warmup_and_wavelet_unfreeze(tmp_path, profile):
+    cfg = get_config(profile)
     cfg.runtime.device = "cpu"
     cfg.runtime.log_every_steps = 1
     cfg.training.effective_global_batch_size = 2
     cfg.training.max_steps = 2
     cfg.model.wavelet.initial_freeze_steps = 1
-    cfg.loss.hpd_warmup_steps = 1
+    if cfg.model.hpd.enabled:
+        cfg.loss.hpd_warmup_steps = 1
     seed_everything(cfg.runtime.seed, True)
     trainer = PretrainingTrainer(cfg, PRISMPretrainModel(cfg.model, cfg.loss), torch.device("cpu"),
                                 allow_unprovenanced_synthetic=True)
@@ -263,11 +302,15 @@ def test_full_size_batch_one_warmup_and_wavelet_unfreeze(tmp_path):
         assert not trainer.train_step(source.next_batch()).optimizer_updated
         result = trainer.train_step(source.next_batch())
         assert result.optimizer_updated and torch.isfinite(result.total)
-        assert result.metrics["hpd_fusion_weight"] == expected_weight
+        if cfg.model.hpd.enabled:
+            assert result.metrics["hpd_fusion_weight"] == expected_weight
+        else:
+            assert not any("hpd" in key for key in result.metrics)
         changed = any(not torch.equal(v, before[k])
                       for k, v in trainer.student_encoder.wavelet.named_parameters())
         assert changed == bool(expected_weight)
-    assert result.metrics["gradient/hpd_slow_encoder"] > 0
+    if cfg.model.hpd.enabled:
+        assert result.metrics["gradient/hpd_slow_encoder"] > 0
     assert all(torch.isfinite(p).all() for p in trainer.model.parameters())
 
 

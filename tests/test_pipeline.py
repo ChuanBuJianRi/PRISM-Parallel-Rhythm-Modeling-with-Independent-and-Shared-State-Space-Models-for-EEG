@@ -62,10 +62,13 @@ def test_manifest_cursor_restores_shuffle_across_epoch(manifest):
         resume.load_state_dict({"epoch": 0, "cursor": 1})
 
 
-def test_demo_pretraining_resume_export_and_finetuning(manifest, tmp_path):
+@pytest.mark.parametrize("profile", [None, "shared_private_cov"])
+def test_demo_pretraining_resume_export_and_finetuning(manifest, tmp_path, profile):
     """Step four ends the first pass through eight windows with batch size two."""
     data = ["--manifest", str(manifest), "--demo", "--device", "cpu", "--batch-size", "2"]
     pretrain = data + ["--steps", "5", "--effective-batch-size", "2"]
+    if profile:
+        pretrain.extend(["--profile", profile])
     full, resumed = tmp_path / "full", tmp_path / "resumed"
     pretrain_PRISM.main(pretrain + ["--output", str(full)])
     args = pretrain + ["--output", str(resumed)]
@@ -82,7 +85,16 @@ def test_demo_pretraining_resume_export_and_finetuning(manifest, tmp_path):
     path = resumed / "encoder.pt"
     encoder = torch.load(path, weights_only=True)
     assert encoder["demo"] and encoder["smoke_test"] and encoder["step"] == 5
-    assert encoder["config"]["ssm"]["late_fusion"]
+    if profile is None:
+        assert encoder["config"] == get_config("debug_shared_private_lite").to_dict()["model"]
+        assert not encoder["config"]["hpd"]["enabled"]
+        assert not encoder["config"]["ssm"].get("late_fusion", False)
+        for key in ("model", "teacher"):
+            assert not any("hpd" in k or "slow_gates" in k for k in checkpoint[key])
+    else:
+        assert encoder["config"]["ssm"]["late_fusion"]
+        assert encoder["config"]["hpd"]["enabled"]
+    assert encoder["config"]["spatial_covariance"]
     assert encoder["data_provenance"] == checkpoint["data_provenance"]
     output = tmp_path / "classifier"
     metrics = finetune_main.main(
