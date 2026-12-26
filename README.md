@@ -20,6 +20,55 @@ PRISM decomposes EEG into five continuous wavelet bands. Each band updates its o
 
 The default `shared_private_lite` encoder has **10,449,256 parameters**, 12 layers per band, model width 192, state dimension 64 and a 256-dimensional window representation. The model consumes continuous features without a discrete tokenizer.
 
+### Four-segment readout for motor imagery
+
+The [small supervised model](./Models/four_segment.py) uses the five-band
+`debug_shared_private_lite` encoder with eight scalp modes and two layers per
+band. It has **9,520 trainable parameters** including its binary head. The
+pretraining model and its 256-dimensional checkpoint interface are unchanged.
+
+```mermaid
+flowchart TD
+    A["19 electrodes, 2 seconds at 200 Hz"] --> B["Wavelets and spatial projection"]
+    B --> C["Five native-rate streams"]
+    C --> D["Selected backbone"]
+    D --> E["Pre-normalization covariance, 950"]
+    D --> F["Band summaries, 40"]
+    D --> G["Four signed temporal terms, 2560"]
+    A --> H["Log amplitude, 1"]
+    E --> I["Concatenate, 3551"]
+    F --> I
+    G --> I
+    H --> I
+    I --> J["Linear classifier, 1 logit"]
+```
+
+Each band keeps its own sampling grid. Divide its normalized complex hidden
+sequence into four consecutive segments. Let their means be H1 through H4.
+Define A = (H1 + H2) / 2 and B = (H3 + H4) / 2. Keep **B − A**, **A + B**,
+**H2 − H1** and **H4 − H3** separately for each mode and feature. These
+four terms recover the four segment means before normalization. Each term
+uses its own per-window RMS across bands, modes, features and quadratures.
+If a length is not divisible by four, the earliest segments receive the
+extra samples, one each. This implementation is for complete, unpadded windows.
+
+The [controlled comparison](./Downstream/four_segment.py) reuses this readout,
+the same 40-parameter wavelet front end, spatial projection and initial linear
+head. It swaps the whole sequence model. The [CNN and Transformer](./Models/temporal_controls.py)
+use independent band weights and the same low-rank spatial mixer design.
+The comparison does not isolate the effect of parameter sharing.
+
+| Backbone | Sequence parameters | Total trainable | Temporal operation |
+| --- | ---: | ---: | --- |
+| SSM | 5,928 | 9,520 | Shared poles and private state-space dynamics |
+| CNN | 5,880 | 9,472 | Causal depthwise and pointwise convolutions |
+| Transformer | 5,880 | 9,472 | Causal attention with rotary positions |
+| No learned backbone | 0 | 3,592 | Fixed pointwise complex expansion |
+
+The last control still learns the wavelets and linear classifier. Its repeated
+feature channels share information, so a matched readout size does not imply
+the same effective feature rank.
+
 ## Visualization
 
 ![Real lifting coefficients of a synthetic example, shown separately at each native rate](./assets/rhythms.png)
@@ -68,6 +117,35 @@ For custom data, assign participants to splits before windowing. Provide EEG in 
 python -m Preprocessing.prepare --csv recordings.csv --output data/study \
   --window-seconds 10 --halo-seconds 1
 ```
+
+### Compare four backbones on EEGMMIDB
+
+Use the complete EEGMMIDB v1.0.0 archive. The [data module](./Downstream/four_segment_data.py)
+reads runs 04, 08 and 12, takes 0.5 to 2.5 seconds after each left/right
+imagery cue, and selects the project’s standard 19 electrodes. It removes DC
+and the 60 Hz Fourier bin, interpolates to 200 Hz and applies average reference.
+
+```bash
+python -m Downstream.four_segment_data --archive /path/to/eegmmidb.zip --output data/mi.npz
+python -m Downstream.four_segment --data data/mi.npz --output runs/four --workers 1
+```
+
+The run trains from scratch on CPU. Use a new output directory. Set
+`--workers 3` to parallelize the three seeds or add `--save-weights` to keep
+selected model states. The fixed pilot uses 24 training, 8 validation and 72
+test participants. Four participants fail the acquisition or event checks,
+and one more participant was used in an earlier development experiment.
+Seeds 7401, 7402 and 7403 share the same per-seed batch order across models.
+Each run uses AdamW for 128 updates with batch size 16, a cosine schedule
+starting at 0.0003, weight decay 0.01 and gradient clipping at norm 1.
+The lowest validation BCE among steps 32, 64 and 128 selects the checkpoint.
+
+Each run writes its validation curve and test balanced accuracy by participant.
+The summary averages over seeds and participants. It reports paired differences
+in percentage points (SSM minus each control) with 20,000 participant bootstrap
+resamples. These intervals condition on a single split and the fitted models.
+This test cohort has appeared in past experiments. Use independent data to
+confirm any architecture ranking.
 
 ### Pretrain the PRISM encoder
 
