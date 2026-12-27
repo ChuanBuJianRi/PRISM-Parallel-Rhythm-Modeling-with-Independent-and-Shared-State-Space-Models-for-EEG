@@ -66,7 +66,10 @@ def collate_eeg_samples(
             raise ValueError("reference_matrix and signal must be on the same device")
 
     batch_size = len(samples)
-    max_channels = max(sample.num_channels for sample in samples)
+    # Sparse named electrodes retain their standard slot. Differential rows
+    # keep their order and are right-padded without changing physical sensors.
+    layouts = [tuple(s.metadata.get("batch_channel_names", ())) for s in samples]
+    max_channels = max(max(s.num_channels, len(layout)) for s, layout in zip(samples, layouts))
     max_electrodes = max(sample.electrode_positions.shape[0] for sample in samples)
     max_samples = max(sample.num_samples for sample in samples)
     signal_dtype = _promoted_float_dtype(samples, "signal")
@@ -131,6 +134,8 @@ def collate_eeg_samples(
 
     for batch_index, sample in enumerate(samples):
         channels, length = sample.signal.shape
+        layout = layouts[batch_index]
+        rows = [layout.index(name) for name in sample.channel_names] if layout else slice(channels)
         sample_signal = sample.signal.to(dtype=signal_dtype)
         sample_observation_mask = sample.observation_mask.to(
             device=device, dtype=torch.bool
@@ -141,22 +146,22 @@ def collate_eeg_samples(
             torch.as_tensor(pad_value, dtype=signal_dtype, device=device),
         )
 
-        signal[batch_index, :channels, :length] = safe_signal
+        signal[batch_index, rows, :length] = safe_signal
         timestamps[batch_index, :length] = sample.timestamps.to(dtype=time_dtype)
-        channel_padding_mask[batch_index, :channels] = True
-        channel_mask[batch_index, :channels] = sample.channel_mask.to(
+        channel_padding_mask[batch_index, rows] = True
+        channel_mask[batch_index, rows] = sample.channel_mask.to(
             device=device, dtype=torch.bool
         )
         time_mask[batch_index, :length] = True
         core_mask[batch_index, :length] = sample.core_mask.to(
             device=device, dtype=torch.bool
         )
-        observation_mask[batch_index, :channels, :length] = sample_observation_mask
+        observation_mask[batch_index, rows, :length] = sample_observation_mask
 
         sample_positions = sample.channel_positions.to(dtype=position_dtype)
         finite_positions = torch.isfinite(sample_positions).all(dim=-1)
-        position_mask[batch_index, :channels] = finite_positions
-        channel_positions[batch_index, :channels] = torch.where(
+        position_mask[batch_index, rows] = finite_positions
+        channel_positions[batch_index, rows] = torch.where(
             finite_positions[:, None],
             sample_positions,
             torch.zeros((), dtype=position_dtype, device=device),
@@ -175,11 +180,11 @@ def collate_eeg_samples(
 
         if sample.reference_matrix is None:
             observation_matrix[
-                batch_index, :channels, :electrodes
+                batch_index, rows, :electrodes
             ] = torch.eye(channels, dtype=signal_dtype, device=device)
         else:
             observation_matrix[
-                batch_index, :channels, :electrodes
+                batch_index, rows, :electrodes
             ] = sample.reference_matrix.to(dtype=signal_dtype)
         already_differential[batch_index] = sample.already_differential
 
@@ -227,7 +232,7 @@ def collate_eeg_samples(
             sample.canonical_recording_id for sample in samples
         ),
         content_checksums=tuple(sample.content_checksum for sample in samples),
-        channel_names=tuple(tuple(sample.channel_names) for sample in samples),
+        channel_names=tuple(layout or tuple(s.channel_names) for s, layout in zip(samples, layouts)),
         electrode_names=tuple(tuple(sample.electrode_names) for sample in samples),
         sampling_rates_hz=sampling_rates_hz,
         references=tuple(sample.reference for sample in samples),

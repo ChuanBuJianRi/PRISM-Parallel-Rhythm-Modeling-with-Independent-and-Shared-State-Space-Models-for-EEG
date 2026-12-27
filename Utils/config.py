@@ -201,6 +201,9 @@ class SSMConfig:
     coupling_scale: float = 0.10
     coupling_energy: bool = False
     late_fusion: bool = False
+    # Independently control input RMS restoration and a trainable block gain.
+    rms_scaled_residual: bool = False
+    learnable_residual_gain: bool = False
 
 
 # Original checkpoints and encoder exports predate these settings. Keep their
@@ -550,6 +553,8 @@ class Config:
         _positive("model.ssm.min_decay", ssm.min_decay)
         _positive("model.ssm.max_pole_hz", ssm.max_pole_hz)
         _positive("model.ssm.residual_scale", ssm.residual_scale)
+        _require_bool("model.ssm.rms_scaled_residual", ssm.rms_scaled_residual)
+        _require_bool("model.ssm.learnable_residual_gain", ssm.learnable_residual_gain)
         _require_bool(
             "model.ssm.gradient_checkpointing",
             ssm.gradient_checkpointing,
@@ -1084,6 +1089,10 @@ class Config:
             del ssm["coupling_energy"]
         if not ssm["late_fusion"]:
             del ssm["late_fusion"]
+        if not ssm["rms_scaled_residual"]:
+            del ssm["rms_scaled_residual"]
+        if not ssm["learnable_residual_gain"]:
+            del ssm["learnable_residual_gain"]
         if all(ssm[key] == value for key, value in _LEGACY_SSM_DEFAULTS.items()):
             for key in _LEGACY_SSM_DEFAULTS:
                 del ssm[key]
@@ -1165,6 +1174,8 @@ def config_from_dict(payload: Mapping[str, Any]) -> Config:
         saved_ssm.update(_LEGACY_SSM_DEFAULTS)
     saved_ssm.setdefault("coupling_energy", False)
     saved_ssm.setdefault("late_fusion", False)
+    saved_ssm.setdefault("rms_scaled_residual", False)
+    saved_ssm.setdefault("learnable_residual_gain", False)
     saved_model["ssm"] = saved_ssm
     saved_loss = dict(top_level["loss"])
     saved_loss.setdefault("pooled_view_weight", 1.0)

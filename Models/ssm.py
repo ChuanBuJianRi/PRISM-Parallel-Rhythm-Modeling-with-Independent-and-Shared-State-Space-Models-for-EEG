@@ -67,9 +67,15 @@ class ComplexRMSNorm(nn.Module):
         self.scale = nn.Parameter(torch.ones(dim))
         self.eps = eps
 
-    def forward(self, x: Tensor) -> Tensor:
-        rms = x.abs().square().mean(dim=-2, keepdim=True)
-        return x * torch.rsqrt(rms + self.eps) * self.scale.view(1, 1, -1, 1)
+    def forward(
+        self, x: Tensor, *, return_rms: bool = False
+    ) -> Tensor | tuple[Tensor, Tensor]:
+        """Normalize across features only, optionally returning the local input scale."""
+        inv_rms = torch.rsqrt(x.abs().square().mean(dim=-2, keepdim=True) + self.eps)
+        normalized = x * inv_rms * self.scale.view(1, 1, -1, 1)
+        if return_rms:
+            return normalized, inv_rms.reciprocal()
+        return normalized
 
 
 def _phase_preserving_dropout(x: Tensor, probability: float, training: bool) -> Tensor:
@@ -358,6 +364,8 @@ class OscillatorySSMBlock(nn.Module):
         max_pole_hz: float,
         residual_scale: float,
         eigenvalues: Optional[Tensor] = None,
+        rms_scaled_residual: bool = False,
+        learnable_residual_gain: bool = False,
     ):
         super().__init__()
         self.norm = ComplexRMSNorm(model_dim)
@@ -375,6 +383,8 @@ class OscillatorySSMBlock(nn.Module):
         )
         self.dropout = dropout
         self.residual_scale = residual_scale
+        self.rms_scaled_residual = rms_scaled_residual
+        self.residual_gain = nn.Parameter(torch.ones(())) if learnable_residual_gain else None
 
     def forward(
         self,
@@ -382,13 +392,24 @@ class OscillatorySSMBlock(nn.Module):
         dt: float | Tensor,
         state: Optional[CTSSMState] = None,
     ) -> tuple[Tensor, CTSSMState]:
-        y = self.spatial(self.norm(x))
+        # One scale per example, spatial mode and native timestamp. Keep the
+        # recurrence in normalized units and the identity path exactly intact.
+        if self.rms_scaled_residual:
+            normalized, rms = self.norm(x, return_rms=True)
+        else:
+            normalized, rms = self.norm(x), None
+        y = self.spatial(normalized)
         y, new_state = self.temporal(y, dt=dt, state=state)
         log_amplitude = torch.log(y.abs().clamp_min(1e-6))
         gate = self.gate(log_amplitude.permute(0, 1, 3, 2))
         gate = gate.permute(0, 1, 3, 2)
         y = _phase_preserving_dropout(y, self.dropout, self.training)
-        return x + self.residual_scale * gate * y, new_state
+        update = self.residual_scale * gate * y
+        if rms is not None:
+            update = update * rms
+        if self.residual_gain is not None:
+            update = update * self.residual_gain
+        return x + update, new_state
 
 
 @dataclass
@@ -414,6 +435,8 @@ class BandSSMEncoder(nn.Module):
         gradient_checkpointing: bool = False,
         local_amplitude_modulation: bool = False,
         eigenvalues: Optional[Tensor] = None,
+        rms_scaled_residual: bool = False,
+        learnable_residual_gain: bool = False,
     ):
         super().__init__()
         self.input_projection = ComplexLinear(1, model_dim, bias=False)
@@ -429,6 +452,8 @@ class BandSSMEncoder(nn.Module):
                     max_pole_hz=max_pole_hz,
                     residual_scale=residual_scale,
                     eigenvalues=eigenvalues,
+                    rms_scaled_residual=rms_scaled_residual,
+                    learnable_residual_gain=learnable_residual_gain,
                 )
                 for _ in range(num_layers)
             ]
@@ -616,6 +641,8 @@ class MultiBandSSM(nn.Module):
         adjacent_band_mixing_scale: float = 0.25,
         adjacent_band_mixing_depth: int = 1,
         eigenvalues: Optional[Tensor] = None,
+        rms_scaled_residual: bool = False,
+        learnable_residual_gain: bool = False,
     ):
         super().__init__()
         if not 1 <= shared_low_frequency_bands <= num_bands:
@@ -639,6 +666,8 @@ class MultiBandSSM(nn.Module):
                 gradient_checkpointing=gradient_checkpointing,
                 local_amplitude_modulation=local_amplitude_modulation,
                 eigenvalues=eigenvalues,
+                rms_scaled_residual=rms_scaled_residual,
+                learnable_residual_gain=learnable_residual_gain,
             )
             for _ in range(independent_bands)
         ]

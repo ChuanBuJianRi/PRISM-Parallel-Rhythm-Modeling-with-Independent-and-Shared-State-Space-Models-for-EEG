@@ -50,7 +50,10 @@ def evaluate_checkpoint(checkpoint, args):
         checkpoint, classifier=True, demo=args.demo, dataset_root=args.dataset_root
     )
     test, _ = open_split(
-        args.manifest, "test", config, args.demo, fingerprint=ckpt["fingerprint"]
+        args.manifest, "test", config, args.demo, fingerprint=ckpt["fingerprint"],
+        # Older classifiers used each reader's original layout. NPZ retains
+        # the electrodes supplied by its manifest for both versions.
+        input_layout=ckpt.get("input_layout", "native"),
     )
     classes = ckpt["classes"]
     loader = make_loader(test, "test", ckpt["task_id"], classes, args)

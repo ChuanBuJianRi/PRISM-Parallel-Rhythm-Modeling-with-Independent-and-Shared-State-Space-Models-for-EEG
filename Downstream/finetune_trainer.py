@@ -43,11 +43,11 @@ def load_checkpoint(path, *, classifier, demo, dataset_root=None):
     return ckpt, config
 
 
-def open_split(manifest, split, config, demo, *, fingerprint=None):
+def open_split(manifest, split, config, demo, *, fingerprint=None, input_layout="standard19"):
     """Check all partitions using the manifest before consuming any windows."""
     from Datasets import build_labeled_dataset
 
-    dataset = build_labeled_dataset(manifest, split, config=config)
+    dataset = build_labeled_dataset(manifest, split, config=config, input_layout=input_layout)
     if bool(getattr(dataset, "is_demo", False)) != demo:
         raise ValueError("A demo manifest and --demo must be used together")
     cert = require_dataset_audit(
@@ -139,6 +139,7 @@ class Trainer:
         self.optimizer = torch.optim.AdamW(self.params, lr=args.lr, weight_decay=args.weight_decay)
         self.metadata = {
             "format": CLASSIFIER_FORMAT, "config": ckpt["config"], "demo": args.demo,
+            "input_layout": getattr(train, "input_layout", None),
             "classes": self.classes, "task_id": task, "protocol": args.protocol,
             "fingerprint": cert.fingerprint, "seed": args.seed, "encoder_step": ckpt["step"],
         }

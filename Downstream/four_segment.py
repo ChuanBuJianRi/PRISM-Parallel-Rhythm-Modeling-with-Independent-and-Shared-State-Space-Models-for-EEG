@@ -61,9 +61,13 @@ def evaluate(net, split):
     return float(F.binary_cross_entropy_with_logits(logits, y)), subject_scores(logits, y, subjects)
 
 
-def fit(kind, seed, splits, output, save_weights=False):
+def fit(kind, seed, splits, output, save_weights=False, *, model_options=None):
     torch.manual_seed(seed)
-    net = FourSegmentPRISM(kind)
+    net = FourSegmentPRISM(kind, **(model_options or {}))
+    # Scaling without a learned gain does not change state_dict keys.
+    ssm = net.encoder.config.ssm
+    options = dict(rms_scaled_residual=ssm.rms_scaled_residual,
+                   learnable_residual_gain=ssm.learnable_residual_gain)
     x, y, _ = splits[0]
     order = training_order(len(x), seed)
     params = [p for p in net.parameters() if p.requires_grad]
@@ -93,9 +97,11 @@ def fit(kind, seed, splits, output, save_weights=False):
     test_bce, per_subject = evaluate(net, splits[2])
     name = f"{kind}_{seed}"
     if save_weights:
-        torch.save(dict(backbone=kind, seed=seed, step=best_step, model=best_state),
+        torch.save(dict(backbone=kind, seed=seed, step=best_step, model=best_state,
+                        model_options=options),
                    output / (name + ".pt"))
-    record = dict(backbone=kind, seed=seed, trainable=sum(p.numel() for p in params),
+    record = dict(backbone=kind, seed=seed, model_options=options,
+                  trainable=sum(p.numel() for p in params),
                   backbone_trainable=sum(p.numel() for p in net.encoder.fast_backbone.parameters()
                                          if p.requires_grad),
                   order_sha256=digest(order), head_sha256=initial_head,
@@ -107,11 +113,13 @@ def fit(kind, seed, splits, output, save_weights=False):
     return record
 
 
-def run_seed(seed, data, output, save_weights):
+def run_seed(seed, data, output, save_weights, ssm_options=None):
     torch.set_num_threads(1)
     splits, xyz = load_mi(data)
     torch.testing.assert_close(xyz, standard19_positions())
-    return [fit(kind, seed, splits, output, save_weights) for kind in BACKBONES]
+    return [fit(kind, seed, splits, output, save_weights,
+                model_options=ssm_options if kind == "ssm" else None)
+            for kind in BACKBONES]
 
 
 def summarize(records):
@@ -129,6 +137,8 @@ def summarize(records):
     means, result = {}, {}
     for kind in BACKBONES:
         group = [grid[kind, seed] for seed in SEEDS]
+        if any(r.get("model_options") != group[0].get("model_options") for r in group):
+            raise ValueError(f"Mismatched model options across seeds for {kind}")
         values = np.array([r["test_by_subject"] for r in group])
         if values.shape != (len(SEEDS), 72) or not np.all((0 <= values) & (values <= 1)):
             raise ValueError("Expected 72 finite per-subject scores in [0,1]")
@@ -138,6 +148,8 @@ def summarize(records):
         result[kind] = dict(trainable=group[0]["trainable"], validation_ba_pct=100 * float(np.mean(val)),
                             test_ba_pct=100 * float(values.mean()),
                             test_by_seed_pct=(100 * values.mean(1)).tolist())
+        if "model_options" in group[0]:
+            result[kind]["model_options"] = group[0]["model_options"]
     ids = np.random.default_rng(3719).integers(0, 72, size=(20_000, 72))
     for kind in BACKBONES:
         if kind != "ssm":
@@ -153,10 +165,16 @@ def main():
     p.add_argument("--output", type=Path, required=True, help="New run directory")
     p.add_argument("--workers", type=int, choices=(1, 2, 3), default=1)
     p.add_argument("--save-weights", action="store_true")
+    p.add_argument("--rms-scaled-residual", action="store_true",
+                   help="Multiply the SSM update by the input RMS at each mode and timestamp")
+    p.add_argument("--learnable-residual-gain", action="store_true",
+                   help="Learn one scalar multiplier per SSM block, initialized to one")
     args = p.parse_args()
+    options = dict(rms_scaled_residual=args.rms_scaled_residual,
+                   learnable_residual_gain=args.learnable_residual_gain)
     args.output.mkdir(parents=True, exist_ok=False)
     with ProcessPoolExecutor(args.workers, mp_context=get_context("spawn")) as pool:
-        jobs = [pool.submit(run_seed, seed, args.data, args.output, args.save_weights)
+        jobs = [pool.submit(run_seed, seed, args.data, args.output, args.save_weights, options)
                 for seed in SEEDS]
         records = [record for job in jobs for record in job.result()]
     result = summarize(records)

@@ -51,7 +51,7 @@ window length and evaluation unit before comparing results across studies.
 | `chbmit` | `chb01/chb01-summary.txt` and EDF files through chb24 | Non-overlapping 10 s windows, positive for any seizure overlap | 19 / 2 / 2. chb21 shares the identity of chb01. Validation uses chb20 and chb22, test uses chb23 and chb24. |
 | `nmt` | `Labels.csv` with `recordname`, `label`, `loc` and files at `<label>/<loc>/<recordname>` | Normal vs abnormal | Hold out approximately 10% of train per class for validation. Keep eval for test. |
 | `tuab` | `edf/<train or eval>/<normal or abnormal>/01_tcp_ar/*.edf` | Normal vs abnormal using 19 channels, with 60 s trimmed at each end | Stratified 20% validation from train. Keep eval for test. |
-| `seedv` | `<subject>_<session>_*.cnt` for IDs 1–16 and sessions 1–3 | Five emotion classes, 1 s windows within stimulus trials, 62 EEG channels at 200 Hz | 12 / 2 / 2 |
+| `seedv` | `<subject>_<session>_*.cnt` for IDs 1–16 and sessions 1–3 | Five emotion classes, 1 s windows within stimulus trials, 19 of 62 EEG channels at 200 Hz | 12 / 2 / 2 |
 | `nm000113` | `sub-*/eeg/*_eeg.edf` and corresponding `*_events.tsv`, runs 00–02 | Five imagined speech categories from event timings | 10 / 2 / 3 |
 | `mat` | `Subject??_1.edf` and `Subject??_2.edf` for 36 subjects | Rest vs mental arithmetic, five 12 s windows per recording at 200 Hz | 26 / 5 / 5 |
 
@@ -104,8 +104,25 @@ recording and content separation. Training verifies signal files against the
 manifest. Regenerate the index in a new directory after changing the source
 files, annotations or protocol.
 
-Each native pretraining example has a 10 s core and 1 s of context on either
-side. The core mask identifies the supervised samples. EEGMMIDB uses all 64
-channels by default. The Python adapter also accepts `montage="subset32"` or
-`montage="standard19"`. See [README.md](README.md) for custom NPZ recordings
-and the synthetic integration fixture.
+## Standard 19-channel batches
+
+Each generic pretraining example has a 10 s core and 1 s of context on
+either side. The core mask identifies the supervised samples. The built-in
+training and evaluation adapters use 19 input rows by default.
+
+- EEGMMIDB, SEED-V, TUAB, NMT, NM000113 and MAT use named electrodes in
+  [standard order](../Datasets/eegmmidb/montages.py). The order is Fp1, Fp2,
+  F7, F3, Fz, F4, F8, T7, C3, Cz, C4, T8, P7, P3, Pz, P4, P8, O1, O2.
+  Legacy T3/T4/T5/T6 labels map to T7/T8/P7/P8. Source coordinates stay
+  aligned with the values. Absent positions are masked at collation.
+- CHB-MIT and ISRUC retain up to 16 and 6 measured derivations respectively.
+  The batch has 19 rows with masked padding. The observation matrix still
+  contains the original electrode differences. The 19-point covariance
+  grid is a separate model readout.
+- The generic EMA trainer can temporarily mask the student view. The
+  source recording and the teacher's selected channels stay intact.
+- Pass `montage="native"` to the generic Python adapters for their original
+  layouts. EEGMMIDB also accepts `full64` and `subset32`. New classifier
+  checkpoints record the selected layout. Classifiers saved before this
+  change use their original reader layout. Custom [NPZ](README.md) and
+  demo manifests keep the channels provided by the caller.

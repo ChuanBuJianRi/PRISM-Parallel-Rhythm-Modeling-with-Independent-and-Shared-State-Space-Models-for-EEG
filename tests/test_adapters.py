@@ -6,13 +6,17 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 
 from Datasets import benchmark_tasks, chbmit, eegmmidb, isruc, seedv
 from Datasets.adapters import build_pretraining_dataset
+from Datasets.base import EEGSample
+from Datasets.collate import collate_eeg_samples, collate_labeled_eeg_samples
 from Datasets.eegmmidb.electrodes import _ELECTRODE_POSITIONS, positions_for_channels
 from Datasets.eegmmidb.reader import load_recording_segment
 from Datasets.leakage import LeakageAuditError
 from Datasets.pretraining_dataset import ManifestSource, build_labeled_dataset
+from Datasets.standard19 import standard19_sample
 from Preprocessing.build_manifest import build
 from Utils.config import DataConfig, get_config
 
@@ -80,7 +84,21 @@ def test_unsupported_edf_units(tmp_path, monkeypatch, unit):
         )
 
 
-def _load(root, output, *, pretrain=True):
+def _check_inputs(batch, measured):
+    assert batch.signal.shape[1] == 19
+    assert (batch.channel_counts == measured).all()
+    if measured == 19:
+        assert all(names == eegmmidb.STANDARD19_CHANNELS for names in batch.channel_names)
+    else:
+        assert batch.already_differential.all()
+        assert not batch.channel_mask[:, measured:].any()
+        assert not batch.observation_mask[:, measured:].any()
+        assert not batch.observation_matrix[:, measured:].any()
+        assert not batch.position_mask[:, measured:].any()
+        assert not batch.signal[:, measured:].any()
+
+
+def _load(root, output, *, pretrain=True, measured=19):
     config = get_config()
     config.data.dataset_root = str(root)
     config.training.batch_size_per_device = 2
@@ -92,7 +110,10 @@ def _load(root, output, *, pretrain=True):
     if pretrain:
         assert not heldout.intersection(subjects["pretrain_train"])
         source = ManifestSource(config, output / "pretrain.jsonl")
-        assert source.next_batch().batch_size == 2
+        assert source.identity.endswith(":standard19")
+        batch = source.next_batch()
+        assert batch.batch_size == 2
+        _check_inputs(batch, measured)
         chunks = source.dataset
         assert not chunks.is_demo and chunks.audit_certificate
         eeg = chunks[0]
@@ -104,6 +125,7 @@ def _load(root, output, *, pretrain=True):
     assert not labeled.is_demo and labeled.audit_certificate
     assert len(labeled.labels) == len(labeled)
     assert labeled.labels[0] == labeled[0].target
+    _check_inputs(collate_labeled_eeg_samples([labeled[0]])[0], measured)
     return labeled
 
 
@@ -115,7 +137,7 @@ def test_isruc(tmp_path, monkeypatch):
         _write(root / str(i) / f"{i}_1.txt", "0\n5\n")
     summary = build("isruc", root, out)
     assert summary["subjects"]["pretrain_train"] == 80
-    assert _load(root, out).labels == (0, 4) * 10
+    assert _load(root, out, measured=6).labels == (0, 4) * 10
     with pytest.raises(FileExistsError):
         build("isruc", root, out)
     config = DataConfig(dataset_root=str(root))
@@ -144,7 +166,7 @@ def test_chbmit_alias_and_holdouts(tmp_path, monkeypatch):
     summary = build("chbmit", root, out)
     assert summary["subjects"]["pretrain_train"] == 19
     assert summary["recordings"]["pretrain_train"] == 20
-    labeled = _load(root, out)
+    labeled = _load(root, out, measured=16)
     assert set(labeled.labels) == {0, 1}
     rows = benchmark_tasks.load_jsonl(out / "heldout.jsonl")
     rows[0]["canonical_subject_id"] = "chbmit:chb01"
@@ -163,12 +185,16 @@ def test_eegmmidb(tmp_path, monkeypatch):
     summary = build("eegmmidb", root, out)
     assert summary["subjects"]["pretrain_train"] == 76
     assert _load(root, out).labels == (0, 1) * 17
+    cfg = get_config()
+    cfg.data.dataset_root = str(root)
+    legacy = build_labeled_dataset(out / "downstream.jsonl", "test", config=cfg, input_layout="native")
+    assert legacy[0].eeg.num_channels == 64
 
 
 @pytest.mark.parametrize("corpus", ["tuab", "nmt"])
 def test_official_eval_kept_for_test(corpus, tmp_path, monkeypatch):
     root, out = tmp_path / "raw", tmp_path / "manifest"
-    _use_edf(monkeypatch, eegmmidb.STANDARD19_CHANNELS, seconds=180)
+    _use_edf(monkeypatch, ("A1", *reversed(eegmmidb.STANDARD19_CHANNELS), "A2"), seconds=180)
     csv = ["recordname,label,loc"]
     for i in range(12):
         label = "normal" if i % 2 else "abnormal"
@@ -227,3 +253,49 @@ def test_downstream_only(corpus, tmp_path, monkeypatch):
     build(corpus, root, out)
     labels = _load(root, out, pretrain=False).labels
     assert len(labels) == (9 if corpus == "nm000113" else 50)
+
+
+def test_partial_standard_layout_preserves_names_values_and_masks():
+    raw = EEGSample(
+        signal=torch.arange(40, dtype=torch.float32).reshape(4, 10),
+        channel_positions=torch.tensor(positions_for_channels(["O2", "T7", "Fz", "C4"])),
+        channel_names=("O2", "T3", "A1", "C4"), sampling_rate_hz=160.,
+        channel_mask=torch.tensor([True, True, True, False]), dataset_id="demo",
+        subject_id="s", recording_id="r", canonical_subject_id="demo:s",
+        canonical_recording_id="demo:r", content_checksum="a" * 64,
+    )
+    sample = standard19_sample(raw)
+    assert sample.channel_names == ("T7", "C4", "O2")
+    assert sample.canonical_subject_id == raw.canonical_subject_id
+    batch = collate_eeg_samples([sample])
+    assert batch.channel_names[0] == eegmmidb.STANDARD19_CHANNELS
+    assert batch.channel_counts.item() == 3
+    assert batch.channel_padding_mask[0].nonzero().flatten().tolist() == [7, 10, 18]
+    assert batch.channel_mask[0].nonzero().flatten().tolist() == [7, 18]
+    torch.testing.assert_close(batch.signal[0, [7, 18]], raw.signal[[1, 0]])
+    torch.testing.assert_close(batch.observation_matrix[0, [7, 10, 18]], torch.eye(3))
+    assert not batch.observation_matrix[0, ~batch.channel_padding_mask[0]].any()
+    assert not batch.observation_mask[0, 10].any()
+
+
+@torch.no_grad()
+def test_masked_padding_preserves_differential_features():
+    from Models.encoder import PRISMEEGEncoder
+
+    sample = EEGSample(
+        signal=torch.randn(2, 400), channel_names=("Fp1-F7", "Fp1-F3"),
+        channel_positions=torch.tensor(positions_for_channels(["Fp1", "Fp1"])),
+        electrode_positions=torch.tensor(positions_for_channels(["Fp1", "F7", "F3"])),
+        reference_matrix=torch.tensor([[1., -1., 0.], [1., 0., -1.]]),
+        sampling_rate_hz=200., already_differential=True, dataset_id="test",
+        subject_id="s", recording_id="r", canonical_subject_id="test:s",
+        canonical_recording_id="test:r", content_checksum="b" * 64,
+    )
+    raw = collate_eeg_samples([sample])
+    aligned = collate_eeg_samples([standard19_sample(sample)])
+    _check_inputs(aligned, 2)
+    torch.testing.assert_close(aligned.observation_matrix[:, :2], raw.observation_matrix)
+    encoder = PRISMEEGEncoder(get_config("debug_shared_private_lite").model).eval()
+    a, b = encoder(raw), encoder(aligned)
+    torch.testing.assert_close(a.pooled, b.pooled, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(a.spatial_covariance, b.spatial_covariance, atol=1e-4, rtol=1e-4)

@@ -6,6 +6,7 @@ import torch
 from torch import Tensor, nn
 
 from Models.encoder import PRISMEEGEncoder, standard19_positions
+from Models.input_rms import INPUT_NORMS, normalize_input
 from Utils.config import get_config
 
 BACKBONES = ("ssm", "no_backbone", "cnn", "transformer")
@@ -43,20 +44,39 @@ def temporal_features(bands: Sequence[Tensor]) -> Tensor:
 
 
 class FourSegmentPRISM(nn.Module):
-    """Small binary classifier for two seconds of 19-channel EEG at 200 Hz.
+    """Small binary classifier for two seconds of EEG at 200 Hz.
 
-    Input is common-average referenced EEG in microvolts in STANDARD19_CHANNELS
-    order. The projection used for pretraining is bypassed only in this model.
+    Input is common-average referenced EEG in microvolts, in the same order as
+    the xyz buffer (default STANDARD19_CHANNELS). The output grid stays fixed.
     No input padding, masked time points or streaming state are supported.
     """
 
-    def __init__(self, backbone: str = "ssm"):
+    def __init__(
+        self,
+        backbone: str = "ssm",
+        *,
+        rms_scaled_residual: bool = False,
+        learnable_residual_gain: bool = False,
+        coupled_rhythm: bool = False,
+        input_norm: str = "raw",
+    ):
         super().__init__()
         if backbone not in BACKBONES:
             raise ValueError(f"Expected one of {BACKBONES}, got {backbone!r}")
+        if backbone != "ssm" and (rms_scaled_residual or learnable_residual_gain or coupled_rhythm):
+            raise ValueError("Residual scaling and rhythm coupling require the SSM backbone")
         self.backbone = backbone
+        if input_norm not in INPUT_NORMS:
+            raise ValueError(f"Unknown input normalization {input_norm!r}")
+        self.input_norm = input_norm
         self.register_buffer("xyz", standard19_positions())
         config = get_config("debug_shared_private_lite").model
+        if coupled_rhythm:
+            config.ssm.coupling_rank = 2
+            config.ssm.coupling_energy = True
+            config.ssm.coupling_scale = 3.0
+        config.ssm.rms_scaled_residual = rms_scaled_residual
+        config.ssm.learnable_residual_gain = learnable_residual_gain
         self.encoder = PRISMEEGEncoder(config)
         self.base_dim = self.encoder.pooling_head[0].in_features
         self.encoder.pooling_head = nn.Identity()
@@ -77,13 +97,14 @@ class FourSegmentPRISM(nn.Module):
                     block.set_state_output_enabled(False)
 
     def encode(self, x: Tensor) -> Tensor:
-        if x.ndim != 3 or x.shape[1:] != (19, 400) or not x.is_floating_point():
-            raise ValueError("Expected floating-point EEG windows [batch, 19, 400]")
-        out = self.encoder({
+        if x.ndim != 3 or x.shape[1:] != (len(self.xyz), 400) or not x.is_floating_point():
+            raise ValueError(f"Expected floating-point EEG windows [batch, {len(self.xyz)}, 400]")
+        batch = {
             "signal": x,
             "sampling_rates_hz": 200.0,
             "electrode_positions": self.xyz[None].expand(len(x), -1, -1),
-        })
+        }
+        out = self.encoder(normalize_input(batch, self.input_norm))
         return torch.cat([out.pooled, temporal_features(out.fast_latents)], dim=1)
 
     def forward(self, x: Tensor) -> Tensor:

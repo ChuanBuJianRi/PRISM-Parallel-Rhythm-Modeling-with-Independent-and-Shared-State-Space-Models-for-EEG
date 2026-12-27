@@ -117,6 +117,8 @@ class PRISMEEGEncoder(nn.Module):
             min_decay=ssm.min_decay,
             max_pole_hz=ssm.max_pole_hz,
             residual_scale=ssm.residual_scale,
+            rms_scaled_residual=ssm.rms_scaled_residual,
+            learnable_residual_gain=ssm.learnable_residual_gain,
             gradient_checkpointing=ssm.gradient_checkpointing,
             local_amplitude_modulation=ssm.local_amplitude_modulation,
             shared_low_frequency_bands=ssm.shared_low_frequency_bands,

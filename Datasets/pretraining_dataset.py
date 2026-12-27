@@ -20,14 +20,15 @@ def _is_npz(manifest):
     return row.get("format") == FORMAT
 
 
-def build_labeled_dataset(manifest, split, *, config):
+def build_labeled_dataset(manifest, split, *, config, input_layout="standard19"):
     partition = {"train": "downstream_train", "val": "downstream_validation",
                  "test": "downstream_test"}[split]
     if _is_npz(manifest):
         return build_npz_dataset(manifest, partition, labeled=True)
     from .adapters import build_downstream_dataset
 
-    return build_downstream_dataset(Path(manifest), data_config=config.data, split=partition)
+    return build_downstream_dataset(Path(manifest), data_config=config.data, split=partition,
+                                    montage=input_layout)
 
 
 class ManifestSource:
@@ -61,6 +62,8 @@ class ManifestSource:
         # Bind resume to row order and window metadata as well as content identities.
         digest = sha256(manifest.read_bytes()).hexdigest()
         self.identity = f"manifest-v1:{digest}:{audit.fingerprint}:{len(data)}"
+        if hasattr(data, "input_layout"):
+            self.identity += f":{data.input_layout}"
         self.epoch = self.cursor = 0
         self._order = None
 

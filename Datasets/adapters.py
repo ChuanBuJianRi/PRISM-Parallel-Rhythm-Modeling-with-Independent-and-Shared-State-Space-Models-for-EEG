@@ -12,8 +12,9 @@ from . import benchmark_tasks, chbmit, eegmmidb, isruc, nmt, seedv, tuab
 from .base import BaseEEGDataset, BaseLabeledEEGDataset
 from .eegmmidb.split import DATASET_ID as EEGMMIDB_ID
 from .leakage import LeakageAuditError
+from .standard19 import Standard19Trials, Standard19Windows
 
-# Adapter, task, training montage, evaluation montage.
+# The last two columns describe each reader's source layouts before selection.
 _REGISTRY = {
     EEGMMIDB_ID: (eegmmidb, "motor_imagery", "full64", "full64"),
     chbmit.DATASET_ID: (chbmit, chbmit.TASK_ID, "native", "native"),
@@ -66,6 +67,12 @@ def _finish(dataset):
     return dataset
 
 
+def _reader_layout(module, requested, source):
+    if requested in (None, "standard19"):
+        return "standard19" if module is eegmmidb else source
+    return source if requested == "native" else requested
+
+
 def build_pretraining_dataset(
     manifest_path: str | Path,
     *,
@@ -87,15 +94,16 @@ def build_pretraining_dataset(
     if sibling.is_file() and sibling not in exclusions:
         exclusions.append(sibling)
     if module is eegmmidb and montage not in {
-        None, "full64", "standard19", "subset32", "triplet", "random"
+        None, "native", "full64", "standard19", "subset32", "triplet", "random"
     }:
         raise ValueError(f"Unsupported EEGMMIDB montage {montage!r}")
     options = {"full_recording_coverage": full_recording_coverage} if module is tuab else {}
     dataset = module.build_pretrain_dataset_from_manifest(
-        path, data_config=data_config, split=split, montage=montage or default,
+        path, data_config=data_config, split=split, montage=_reader_layout(module, montage, default),
         exclusion_manifest_paths=tuple(exclusions), **options,
     )
-    return _finish(dataset)
+    dataset = _finish(dataset)
+    return Standard19Windows(dataset) if montage in (None, "standard19") else dataset
 
 
 def build_downstream_dataset(
@@ -112,11 +120,12 @@ def build_downstream_dataset(
         raise ValueError("Downstream training requires a downstream split")
     path = Path(manifest_path).expanduser()
     module, task, _, default = _resolve(path, data_config, split)
-    if module is eegmmidb and montage not in {None, "full64", "standard19", "subset32"}:
+    if module is eegmmidb and montage not in {None, "native", "full64", "standard19", "subset32"}:
         raise ValueError(f"Unsupported EEGMMIDB montage {montage!r}")
     options = {"full_recording_coverage": full_recording_coverage} if module is tuab else {}
     dataset = module.build_downstream_dataset_from_manifest(
         path, data_config=data_config, split=split, task_id=task_id or task,
-        montage=montage or default, **options,
+        montage=_reader_layout(module, montage, default), **options,
     )
-    return _finish(dataset)
+    dataset = _finish(dataset)
+    return Standard19Trials(dataset) if montage in (None, "standard19") else dataset

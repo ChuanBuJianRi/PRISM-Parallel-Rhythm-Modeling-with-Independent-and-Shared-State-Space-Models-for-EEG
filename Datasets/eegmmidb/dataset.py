@@ -104,7 +104,7 @@ class EEGMMIDBChunkDataset(BaseEEGDataset):
         window_seconds: float = WINDOW_SECONDS,
         halo_seconds: float = HALO_SECONDS,
         stride_seconds: float = STRIDE_SECONDS,
-        montage: MontageName | Literal["random"] = "random",
+        montage: MontageName | Literal["random"] = "standard19",
         seed: int = 2026,
     ) -> None:
         self.manifest_rows = manifest_rows
@@ -280,7 +280,7 @@ class EEGMMIDBMotorImageryDataset(BaseLabeledEEGDataset):
         split: str,
         task_id: str,
         certificate: LeakageAuditCertificate,
-        montage: MontageName = "full64",
+        montage: MontageName = "standard19",
     ) -> None:
         self.manifest_rows = [row for row in manifest_rows if row["split"] == split]
         self.dataset_root = dataset_root
@@ -439,7 +439,7 @@ def build_pretrain_dataset_from_manifest(
     split: str,
     data_config: DataConfig,
     exclusion_manifest_paths: Sequence[Path] = (),
-    montage: MontageName | Literal["random", "triplet"] = "random",
+    montage: MontageName | Literal["random", "triplet"] = "standard19",
     verify_content_files: bool | None = None,
 ) -> EEGMMIDBChunkDataset | EEGMMIDBMontageTripletDataset:
     rows = load_jsonl(manifest_path)
@@ -480,7 +480,7 @@ def build_downstream_dataset_from_manifest(
     split: str,
     task_id: str,
     data_config: DataConfig,
-    montage: MontageName = "full64",
+    montage: MontageName = "standard19",
     verify_content_files: bool | None = None,
 ) -> EEGMMIDBMotorImageryDataset:
     rows = load_jsonl(manifest_path)
